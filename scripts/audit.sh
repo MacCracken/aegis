@@ -16,6 +16,17 @@ red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 gate()  { printf '\n--- %s ---\n' "$*"; }
 
+# DCE build that fails the audit when the compiler does. Piped into `tail`,
+# the status was tail's, and the gates after it ran an old binary in build/.
+build() {
+    out=$(CYRIUS_DCE=1 cyrius build "$@" 2>&1) || {
+        echo "$out" | tail -30
+        red "build FAILED: $*"
+        exit 1
+    }
+    echo "$out" | tail -1
+}
+
 gate "deps"
 cyrius deps
 
@@ -63,13 +74,19 @@ green "api surface matches snapshot"
 
 gate "build (DCE)"
 mkdir -p build
-CYRIUS_DCE=1 cyrius build src/main.cyr build/aegis 2>&1 | tail -1
+build src/main.cyr build/aegis
 size=$(wc -c < build/aegis)
 green "aegis: ${size} bytes"
 
 gate "ELF check"
 xxd -l 4 build/aegis | grep -q "7f45 4c46" && green "ELF magic ok" \
     || { red "build/aegis is not an ELF"; exit 1; }
+
+gate "build (agnos)"
+# Compile only, as in CI: the daemon and the suite. Running them takes an
+# agnos kernel (docs/development/roadmap.md, 1.4.x).
+build --agnos src/main.cyr build/aegis-agnos
+build --agnos tests/aegis.tcyr build/aegis-tests-agnos
 
 gate "smoke"
 out=$(./build/aegis 2>&1)
@@ -94,7 +111,7 @@ if [ -x "$HOME/.cyrius/bin/cycc_aarch64" ] && command -v qemu-aarch64 >/dev/null
     for t in tests/*.tcyr; do
         [ -f "$t" ] || continue
         name=$(basename "$t" .tcyr)
-        CYRIUS_DCE=1 cyrius build --aarch64 "$t" "build/${name}_aarch64" 2>&1 | tail -1
+        build --aarch64 "$t" "build/${name}_aarch64"
         arm_out=$(qemu-aarch64 "build/${name}_aarch64" 2>&1) || {
             echo "$arm_out" | grep -E 'FAIL|passed' | tail -30
             red "aarch64 tests FAILED"
@@ -110,16 +127,16 @@ gate "fuzz"
 for f in tests/*.fcyr; do
     [ -f "$f" ] || continue
     name=$(basename "$f" .fcyr)
-    CYRIUS_DCE=1 cyrius build "$f" "build/$name" 2>&1 | tail -1
-    timeout 10 "build/$name" || { red "FUZZ CRASH: $name"; exit 1; }
+    build "$f" "build/fuzz_$name"                # not build/aegis: the daemon
+    timeout 10 "build/fuzz_$name" || { red "FUZZ CRASH: $name"; exit 1; }
 done
 
 gate "bench"
 for b in tests/*.bcyr; do
     [ -f "$b" ] || continue
     name=$(basename "$b" .bcyr)
-    CYRIUS_DCE=1 cyrius build "$b" "build/$name" 2>&1 | tail -1
-    "build/$name"
+    build "$b" "build/bench_$name"
+    "build/bench_$name"
 done
 
 gate "security pattern scan"

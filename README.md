@@ -8,7 +8,7 @@ Consumers: **daimon** (security-policy enforcement), **argonaut** (boot hardenin
 
 ## Status
 
-**1.2.2** — current, on cyrius 6.7.18. The public API surface is SemVer-stable:
+**1.2.3** — current, on cyrius 6.7.24. The public API surface is SemVer-stable:
 additions are non-breaking, removals or renames need a major bump. 1.1.x was
 the PAM fold (from the agnosys → agnodrm decomposition), toolchain and dependency
 refreshes, an append-only NDJSON event sink (1.1.7), and a P(-1) hardening pass
@@ -17,6 +17,8 @@ at 1.1.6 (18 findings, [`docs/audit/2026-08-24-audit.md`](docs/audit/2026-08-24-
 that followed symlinks, IPv6 agents that could never be isolated, and a PAM
 parser that disagreed with Linux-PAM. See
 [`docs/audit/2026-11-04-audit.md`](docs/audit/2026-11-04-audit.md).
+1.2.3 makes the scanners, the event sink and the PAM reads work on agnos, and
+the x86_64 release binary the daemon: through 1.2.2 it was the fuzz harness.
 
 Shipped surface: nein firewall integration (`aegis_isolate_agent` /
 `aegis_rate_limit_agent` / `aegis_hardened_host` + render/validate wrappers),
@@ -26,8 +28,9 @@ ring-buffer events log, boundary-validated API (allowlists on `agent_id`,
 integer; no-follow-symlink scanner and PAM readers), and the `pam_*` surface in
 `src/pam.cyr`.
 
-**414 passed / 0 failed** across 104 test groups + 1000-iter fuzz on every JSON
-parser. Live counts and toolchain/dependency pins are in
+**646 passed / 0 failed** across 127 test groups, on x86_64 and on aarch64 under
+qemu, + a fuzz harness over every JSON parser. Live counts and
+toolchain/dependency pins are in
 [`docs/development/state.md`](docs/development/state.md).
 
 ## Quick Start
@@ -82,7 +85,7 @@ Ring primitive (events log; cap captured at `aegis_new` time — see [ADR 0005](
 
 - `aegis_ring_new`, `aegis_ring_push`, `aegis_ring_get`, `aegis_ring_len`, `aegis_ring_cap`
 
-JSON serde — every record gains `<name>_to_json` / `<name>_from_json` (rendered) plus `<name>_to_json_v` / `<name>_from_json_v` (typed-value tree). Wire format is consumed by daimon / argonaut; field names are snake_case and enum variants are PascalCase.
+JSON serde — every record gains `<name>_to_json` / `<name>_from_json` (rendered) plus `<name>_to_json_v` / `<name>_from_json_v` (typed-value tree). Wire format is consumed by daimon / argonaut; field names are snake_case and enum variants are PascalCase. Timestamps are RFC 3339 in UTC. Text that is not UTF-8 (a file name can hold any byte) is written with U+FFFD for each stray byte.
 
 The frozen public surface — **217 public fns**, machine-checkable — lives at [`docs/development/api-surface.snapshot`](docs/development/api-surface.snapshot); CI gates additions and removals against it via [`scripts/check-api-surface.sh`](scripts/check-api-surface.sh). Additions are non-breaking; removals or renames need a major bump.
 
@@ -108,8 +111,8 @@ docs/
 ## Documentation
 
 - [`docs/development/state.md`](docs/development/state.md) — live project state (refreshed every release).
-- [`docs/development/roadmap.md`](docs/development/roadmap.md) — milestones through v1.0; remaining work toward 1.0.0.
-- [`docs/adr/`](docs/adr/) — Architectural Decision Records (sentinels, cstr API boundary, integer-array threat counts, hashmap flavor, ring buffer).
+- [`docs/development/roadmap.md`](docs/development/roadmap.md) — work ahead, by release line.
+- [`docs/adr/`](docs/adr/) — Architectural Decision Records (sentinels, cstr API boundary, integer-array threat counts, hashmap flavor, ring buffer, fail-closed rendering).
 - [`docs/architecture/001-cyrius-port-gaps.md`](docs/architecture/001-cyrius-port-gaps.md) — non-obvious cyrius-implementation constraints found during the rust → cyrius port.
 - [`docs/doc-health.md`](docs/doc-health.md) — living ledger of doc currency (fresh / stale / archived / open-question), refreshed when docs are touched.
 - [`docs/examples/`](docs/examples/) — runnable consumer examples.

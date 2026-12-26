@@ -91,7 +91,7 @@ Aegis ran the original P(-1) pass during 0.5–0.8.x; the pre-1.0 hardening cycl
 
 ### Closeout Pass (before each minor / `X.Y.0` and the v1.0.0 cut)
 
-Per the v1.0.0 sign-off checklist in [`docs/development/roadmap.md`](docs/development/roadmap.md):
+The v1.0.0 sign-off checklist (its record is CHANGELOG `[1.0.0]`, "Verified at sign-off"):
 
 - `./scripts/audit.sh` green, every gate, zero warnings tolerated.
 - API snapshot matches `cyrius api-surface --scope=project`.
@@ -107,6 +107,6 @@ Per the v1.0.0 sign-off checklist in [`docs/development/roadmap.md`](docs/develo
 - [`docs/guides/`](docs/guides/) — Task-oriented how-tos
 - [`docs/examples/`](docs/examples/) — Runnable examples (incl. `basic_consumer.cyr`)
 - [`docs/development/state.md`](docs/development/state.md) — Live state
-- [`docs/development/roadmap.md`](docs/development/roadmap.md) — Milestones through v1.0
-- [`docs/development/api-surface.snapshot`](docs/development/api-surface.snapshot) — Machine-checkable v1.0 baseline (gated by CI)
+- [`docs/development/roadmap.md`](docs/development/roadmap.md) — Work ahead, by release line
+- [`docs/development/api-surface.snapshot`](docs/development/api-surface.snapshot) — Machine-checkable public surface (gated by CI)
 - [`docs/doc-health.md`](docs/doc-health.md) — Doc-currency ledger; refresh in place when docs are touched

@@ -49,34 +49,42 @@ sink today was reported by a library caller. This line gives aegis a run loop.
 
   It fails closed today. `substack` needs a new `PAM_CTL_SUBSTACK` constant
   and `@include` a directive record, so it is minor-sized. Match keywords
-  case-insensitively, as `pam_handlers.c` does with `strcasecmp`. While here:
-  `pam_list_sessions` answers Ok with no sessions when `/usr/bin/who` is
-  missing, because `run_capture` returns Ok.
+  case-insensitively, as `pam_handlers.c` does with `strcasecmp`.
 - **`scripts/bench.sh`** — run the benches and append `bench-history.csv`.
   Today the CSV is appended by hand at each release. Patch-sized: lands any
   time in the line.
 
 ## 1.4.x — runs on AGNOS
 
-`cyrius build --agnos` compiles today, but that is all it proves. The file
-paths are Linux-only at runtime:
+The scanners, the event sink and the PAM reads work there since 1.2.3, and the
+test suite passed on the agnos 1.58.2 kernel in QEMU. CI only compiles for
+agnos. What is left:
 
-- **Opens.** Every `sys_open(path, flags, mode)` in `src/` uses the Linux
-  argument order. agnos's `sys_open` is `(name, namelen, flags)` and takes
-  `AO_*` flags. The stdlib's `file_open` bridges both, so move the scanner, the
-  PAM reads and the event sink onto it.
-- **No `fstat`.** agnos has no fstat-by-fd syscall, and the stdlib's
-  `sys_fstat` returns -1 there. Three paths depend on it:
-  - `_aegis_stat_modesize` reports every scanned file as unreadable;
-  - the event sink's ownership check refuses every file (1.2.2, F-29);
-  - the PAM reads size their buffer from it (1.2.2, F-42), so they refuse
-    every file.
+- **Run the suite on agnos in CI**, the way 1.2.2 added the qemu-aarch64 gate.
+  It needs an agnos disk image that a CI job can download, or a build of one
+  in the job. By hand, in an agnos checkout beside a built gnoboot:
 
-  The stdlib note (`lib/syscalls_x86_64_agnos.cyr`, above `sys_fstat`) names
-  the two ways out: gate the path, or fall back to path-based `sys_stat` and
-  document the race that reopens (F-6).
-- **Prove it.** Run the test suite under agnos in QEMU, the same way 1.2.2
-  added the qemu-aarch64 gate.
+  ```sh
+  BASESTACK_SELFTEST=1 ./scripts/build.sh      # a kernel that runs /bin/probe at boot
+  scripts/smoke/basestack-run-smoke.sh \
+      ../aegis/build/aegis-tests-agnos "623 passed, 0 failed" aegis
+  ```
+
+  `./scripts/audit.sh` here builds that binary. The script's disk has no
+  `/tmp`, which the suite makes for itself, and no `/etc/passwd` or
+  `/etc/pam.d`, so `pam_list_users`, `pam_get_user_info` and
+  `pam_list_services` are held to Err there. The files that the suite writes
+  itself are read on agnos either way.
+- **Files on a FAT or exFAT volume.** agnos's `stat` and `lstat` answer -1 for
+  every path there, so a scan reports `missing_binary` for a file that exists,
+  and the database check passes over a data directory. It waits on agnos.
+- **Directory modes.** agnos makes every directory on ext2 and ZFS with mode
+  0755, whatever mode a program asks for, and its `chmod` does nothing. So the
+  database check reports each data directory made there as world-accessible,
+  which is true, and nobody there can follow its advice to run `chmod 700`. It
+  waits on agnos.
+- **Sessions.** `pam_list_sessions` runs `/usr/bin/who`, which agnos does not
+  have, so it answers Err there. It needs another source for who is logged in.
 
 ## 1.x — waiting on a consumer
 

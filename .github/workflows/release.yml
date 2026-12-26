@@ -40,11 +40,14 @@ jobs:
         # and re-points ~/.cyrius/{bin,lib} at it — same mechanism as CI.
         # Pin parsed from cyrius.cyml [package].cyrius (single source of
         # truth). The compiler driver is `cyrius` over `cycc` codegen.
+        # Download first, then run, as in ci.yml: piped into `sh`, a failed
+        # download exits 0, and here that leaves a tag without a release.
         run: |
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain
@@ -90,14 +93,27 @@ jobs:
           done
 
       - name: Fuzz
+        # Not into build/: tests/aegis.fcyr would land on build/aegis, the
+        # daemon that the archive step ships.
         run: |
           for f in tests/*.fcyr; do
             [ -f "$f" ] || continue
             name=$(basename "$f" .fcyr)
-            CYRIUS_DCE=1 cyrius build "$f" "build/$name"
-            timeout 10 "build/$name" || { echo "FUZZ CRASH: $name"; exit 1; }
+            CYRIUS_DCE=1 cyrius build "$f" "/tmp/rel_fuzz_$name"
+            timeout 10 "/tmp/rel_fuzz_$name" || { echo "FUZZ CRASH: $name"; exit 1; }
             echo "  $name: ok"
           done
+
+      - name: Verify the binaries are the daemon
+        # Through 1.2.2 the x86_64 asset was the fuzz harness: the step above
+        # built it over build/aegis. The aarch64 binary cannot run here, so
+        # its start-up line is looked for in the file.
+        run: |
+          ./build/aegis | tee /tmp/rel_smoke
+          grep -q "aegis ready" /tmp/rel_smoke
+          if [ -f build/aegis-aarch64 ]; then
+            grep -qa "aegis ready" build/aegis-aarch64
+          fi
 
       - name: Archive
         run: |

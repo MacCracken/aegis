@@ -12,6 +12,7 @@ cyrius test                              # run tests/*.tcyr
 
 - `src/lib.cyr` — library surface (records, accessors, daemon API).
 - `src/firewall.cyr` — nein firewall builders for `QA_ISOLATE` / `QA_RATELIMIT`.
+- `src/pam.cyr` — PAM surface: parses, validates and renders `/etc/pam.d` rules; reads `/etc/passwd` and `who`.
 - `src/main.cyr` — entry point. Top-level `var r = main(); syscall(SYS_EXIT, r);`.
 - `tests/` — test suite (`.tcyr` files, auto-discovered by `cyrius test`).
 

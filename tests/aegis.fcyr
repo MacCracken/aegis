@@ -5,6 +5,9 @@
 #   2. Feed a curated set of malformed / edge JSON inputs to catch
 #      degenerate paths (empty input, wrong top-level type, missing
 #      required fields, type mismatches, deeply-null fields).
+#   3. Write findings whose text is random bytes; assert that the JSON
+#      reads back. bayan refuses text that is not UTF-8, so it judges
+#      what _aegis_utf8 let through.
 #
 # Pass criterion: process exits 0 within the CI's 10 s timeout.
 # Coverage: not measured (cyrius lacks coverage tooling) — the
@@ -111,12 +114,41 @@ fn _fuzz_random(iters, max_len) {
     return 0;
 }
 
+# Short texts, half of them all bytes from 0x80 up, so that whole, cut and
+# malformed UTF-8 sequences all come up. Returns the texts that did not read
+# back.
+fn _fuzz_written_text(iters) {
+    var lost = 0;
+    var i = 0;
+    while (i < iters) {
+        var buf = alloc(16);
+        random_bytes(buf, 16);
+        var n = load8(buf) & 15;                 # 0..15 bytes, from buf + 1
+        if (i & 1) {
+            var j = 1;
+            while (j <= n) {
+                store8(buf + j, load8(buf + j) | 0x80);
+                j = j + 1;
+            }
+        }
+        var text = str_new(buf + 1, n);
+        var f = finding_new(THREAT_LOW, str_from("fuzz"), text, text);
+        if (finding_from_json(finding_to_json(f)) == 0) { lost = lost + 1; }
+        i = i + 1;
+    }
+    return lost;
+}
+
 fn main() {
     alloc_init();
     sakshi_set_level(SK_ERROR);
     _fuzz_known_inputs();
     _fuzz_random(1000, 2048);
-    println("fuzz: ok (1000 random + curated edge-case inputs)");
+    if (_fuzz_written_text(20000) != 0) {
+        println("fuzz: FAIL: a written finding did not read back");
+        return 1;
+    }
+    println("fuzz: ok (1000 random + curated edge-case inputs, 20000 written texts)");
     return 0;
 }
 

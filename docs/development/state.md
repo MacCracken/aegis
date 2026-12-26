@@ -7,6 +7,20 @@
 
 ## Version
 
+**1.2.3** — cyrius `6.7.18` to `6.7.24`, agnostik `2.0.0` to `2.0.1`, nein
+`1.9.1` to `1.9.4`, and repairs (2026-12-24). The scanners, the event sink and
+the PAM reads work on agnos, where every one of them refused every file. The
+x86_64 asset of each release through 1.2.2 was the fuzz harness; it is the
+daemon now, and the release checks it. Text that is not UTF-8 is written with
+U+FFFD. `pam_list_sessions` answers Err when `who` fails and
+`pam_list_services` when `/etc/pam.d` cannot be read, and the database check
+judges a directory that aegis cannot open. An integer outside the i64 range no
+longer refuses a whole config. Event metadata is written in the byte order of
+its keys. The readers follow the new stdlib: RFC 3339 timestamps with their
+offset, and no document with bytes that are not UTF-8. 217-fn surface
+unchanged; 646 tests pass on x86_64 and aarch64, 623 on agnos. See CHANGELOG
+`[1.2.3]`.
+
 **1.2.2** — third P(-1) hardening pass (2026-11-04), paired with the 1.2.x
 minor, plus nein `1.9.0` → `1.9.1` (bote-core `3.8.0` → `3.8.9` at nein's pin).
 **21 findings (F-28..F-48): 20 fixed, F-47 deferred to 1.3.x** — see
@@ -84,14 +98,23 @@ changed to in-place-plus-`--check` in 6.5.x, so the fmt gate in `audit.sh` and
 
 ## Toolchain
 
-- **Cyrius pin**: `6.7.18` (in `cyrius.cyml [package].cyrius`). Bumped from
-  `6.7.9` at 1.2.1 (`6.6.20` at 1.2.0, `6.6.2` at 1.1.9). Behaviours that
-  matter to this repo:
-  - **bayan 1.11.1 refuses duplicate object keys and leading-zero numbers**
-    (6.7.18), so every aegis `*_from_json` returns 0 for them — a duplicate
-    key used to be accepted, first one winning.
-  - **DCE compacts** on 6.7.18: the daemon's `CYRIUS_DCE=1` build is 668 KB,
-    2.1 MB of unreachable code removed (6.7.9 only NOP-filled it, 2.37 MB).
+- **Cyrius pin**: `6.7.24` (in `cyrius.cyml [package].cyrius`). Bumped from
+  `6.7.18` at 1.2.3 (`6.7.9` at 1.2.1, `6.6.20` at 1.2.0, `6.6.2` at 1.1.9).
+  Behaviours that matter to this repo:
+  - **bayan 1.11.7 refuses a document** with a duplicate key or a leading-zero
+    number (since 6.7.18), and since 6.7.24 one with bytes that are not UTF-8,
+    a raw control byte in a string, or a number past the f64 range. Every
+    aegis `*_from_json` returns 0 for them. An integer from 2^63 to 2^64-1 is a
+    type of its own there, which `_aegis_jv_is_int` and `_aegis_jv_num` handle;
+    a larger one is a float, and so is `-0`.
+  - **`iso8601_parse` is strict RFC 3339** (6.7.24): it applies the offset, and
+    answers -1 for a timestamp with no zone or a date that does not exist.
+  - **The stdlib has no `sys_fstat` on agnos** (-ENOSYS), and `sys_open` takes
+    other arguments there. aegis opens with `file_open`, and uses `lstat` or a
+    seek where it would ask `fstat`.
+  - **DCE compacts** on x86_64 and agnos: the daemon's `CYRIUS_DCE=1` build is
+    45,752 bytes on both (676,784 on x86_64 at 1.2.2). On aarch64 dead code is
+    only NOP-filled, so it is 2,556,600 bytes.
   - **A `path` override is used only in local mode** (6.7.6). A default
     `cyrius deps` / build resolves the tag and prints a hint naming the
     sibling checkouts it skipped; `CYRIUS_LOCAL=1` (or `--local`) builds
@@ -114,13 +137,14 @@ changed to in-place-plus-`--check` in 6.5.x, so the fmt gate in `audit.sh` and
   - The pin is past **6.6.6**, the floor for a PE build's `O_APPEND` to append
     rather than overwrite. aegis ships no PE target; the event sink's
     restart-append path was re-verified at 1.1.9 anyway.
-- **Build warnings on 6.7.18**: none — the daemon, test, bench, fuzz and
-  example builds are all clean, and the daemon builds clean for `--aarch64`
-  and `--agnos` too. The two dependency-level warnings 1.2.0 carried (the
-  `sigil` stdlib-leaf collision, the large-static-data note) are gone with
-  nein 1.9.0's pins.
-- **CI**: [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — toolchain install, `cyrius deps`, syntax check (`--with-deps`), fmt (`--check`), lint, vet, **api-surface drift gate** (0.9.2+), DCE build, ELF check, aarch64 cross-build (best-effort), smoke, full test suite, the test suite again on aarch64 under qemu-user (1.2.2+), fuzz, benchmarks, security pattern scan, doc + version-consistency gates.
-- **Release**: [`.github/workflows/release.yml`](../../.github/workflows/release.yml) — runs CI, verifies tag matches `VERSION`, builds x86_64 + aarch64 (best-effort), packages source tarball + `aegis-<ver>-lib.cyr` + binaries + `SHA256SUMS`. `0.x` tags ship as prerelease.
+- **Build warnings on 6.7.24**: one, in every build and none from aegis source:
+  `./lib/ shadows version-pinned … sigil 3.14.10 (pinned: 3.14.9)`. nein 1.9.4
+  pins sigil 3.14.10 and the toolchain bundles 3.14.9. aegis calls nothing in
+  sigil. It goes away when the two agree. `cyrius lib sync --full`, which the
+  warning suggests, is not the repair: it vendors the whole stdlib and
+  rewrites `cyrius.lock`.
+- **CI**: [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — toolchain install, `cyrius deps`, syntax check (`--with-deps`), fmt (`--check`), lint, vet, **api-surface drift gate** (0.9.2+), DCE build, ELF check, aarch64 cross-build (best-effort), agnos build of the daemon and the suite (1.2.3+, compile only), smoke, full test suite, the test suite again on aarch64 under qemu-user (1.2.2+), fuzz, benchmarks, security pattern scan, doc + version-consistency gates.
+- **Release**: [`.github/workflows/release.yml`](../../.github/workflows/release.yml) — runs CI, verifies tag matches `VERSION`, builds x86_64 + aarch64 (best-effort), checks that both binaries are the daemon (1.2.3+), packages source tarball + `aegis-<ver>-lib.cyr` + binaries + `SHA256SUMS`. `0.x` tags ship as prerelease.
 - **Local one-shot**: [`scripts/audit.sh`](../../scripts/audit.sh) — every CI gate locally.
 
 ## Source
@@ -137,6 +161,11 @@ The 1.2.2 audit pass changed how each seam treats hostile input:
 - The sink refuses symlinks, FIFOs and files it does not own alone.
 - PAM lines are assembled the way Linux-PAM's `pam_line.c` assembles them.
 
+At 1.2.3 the same seams got an agnos form, every string that goes into a record
+passes `_aegis_utf8` on its way into the JSON, and a read that fails is an Err
+in `src/pam.cyr`, never an empty list. The database check asks `stat` and opens
+nothing.
+
 **Allocator note for consumers**: aegis never calls `free`, and the default bump
 allocator's `free` is a no-op. Steady-state memory tracks *total events reported*,
 not the ring's capacity — [ADR 0005](../adr/0005-fixed-cap-ring-buffer-events-log.md)
@@ -146,9 +175,9 @@ bounds CPU and live-set size, not process RSS.
 
 | Harness | Status |
 |---------|--------|
-| `tests/aegis.tcyr` | **533 passed / 0 failed** across 118 test groups on 6.7.18, on x86_64 and under qemu-aarch64 (428/105 at 1.2.1). The 13 groups added at 1.2.2 cover F-28..F-46, and each was confirmed to fail against the 1.2.1 sources. 12 groups added at 1.1.6 cover F-10..F-27; `src/pam.cyr` entered the test TU at 1.1.6 with 7 dedicated groups after having zero assertions. |
-| `tests/aegis.fcyr` | Real fuzz: 1000 random-byte iterations + ~30 curated edge-case JSON inputs through all 8 record-from-json parsers. Runs in ~1 s. |
-| `tests/aegis.bcyr` | 3 benches on 6.7.18: `aegis_next_id` 851 ns, `security_event_new` 2.422 µs, `aegis_report_event` 2.499 µs (avg, 50–100k iter). `aegis_report_event` is −26% against the 1.2.2 P(-1) baseline row (3.381 µs): F-37 stopped building log lines below the bench's `SK_ERROR` level. The other two are within 1%. Single run on a shared host. 6.5.x's harness subtracts a measured timer floor, so these are not comparable to pre-1.1.5 rows. History in [`bench-history.csv`](../../bench-history.csv). |
+| `tests/aegis.tcyr` | **646 passed / 0 failed** across 127 test groups on 6.7.24, on x86_64 and under qemu-aarch64 (533/118 at 1.2.2). The `--agnos` build has 623 of them and passed on the agnos 1.58.2 kernel in QEMU, run by hand (roadmap 1.4.x has the commands). The 9 groups added at 1.2.3 cover timestamps, integers past 2^63-1, text that is not UTF-8, the order of metadata, a failing `who`, an unreadable service directory, the three PAM reads on files of known content and on the host's own, and a data directory that cannot be opened. The 13 groups added at 1.2.2 cover F-28..F-46, and each was confirmed to fail against the 1.2.1 sources. 12 groups added at 1.1.6 cover F-10..F-27; `src/pam.cyr` entered the test TU at 1.1.6 with 7 dedicated groups after having zero assertions. |
+| `tests/aegis.fcyr` | Real fuzz: 1000 random-byte iterations + ~30 curated edge-case JSON inputs through all 8 record-from-json parsers, and since 1.2.3 20,000 findings with random text that must read back. Runs in ~0.2 s. |
+| `tests/aegis.bcyr` | 3 benches on 6.7.24: `aegis_next_id` 895 ns, `security_event_new` 1.446 µs, `aegis_report_event` 1.516 µs (lowest average of nine runs, 50–100k iter). 1.2.2, run in turn with it, took 969 ns, 1.570 and 1.641 µs, where its own release row has 851 ns, 2.422 and 2.499 µs. Compare rows measured together only. 6.5.x's harness subtracts a measured timer floor, so these are not comparable to pre-1.1.5 rows. History in [`bench-history.csv`](../../bench-history.csv). |
 
 ## Dependencies
 
@@ -171,24 +200,23 @@ Direct (declared in `cyrius.cyml`):
   packaging, not a declaration. Seven transitive-only entries added at 1.1.4
   (`thread`, `thread_local`, `freelist`, `ct`, `keccak`, `slice`, `sync`) were
   removed at 1.1.5; `cyrius deps` reads the dist bundles' sidecars itself.
-- **agnostik (v2.0.0)** — `src/types.cyr` for `agent_id_new` (UUID v4 over
+- **agnostik (v2.0.1)** — `src/types.cyr` for `agent_id_new` (UUID v4 over
   `getrandom`); `src/error.cyr` for `stik_err_invalid_argument` /
   `stik_err_io`, the two constructors aegis's PAM path invokes. `lib/agnostik_*.cyr`
   is resolved by `cyrius deps` — not committed.
-- **nein (v1.9.1)** — `dist/nein.cyr` single-file bundle (`firewall_*` /
+- **nein (v1.9.4)** — `dist/nein.cyr` single-file bundle (`firewall_*` /
   `table_*` / `chain_*` / `rule_*` / `match_*` / `verdict_*` API + constants).
   Used by `src/firewall.cyr` to build nftables rulesets for `QA_ISOLATE` /
   `QA_RATELIMIT` quarantine actions and the hardened-host baseline.
 
 Transitive (resolved from nein's manifest, **not declared by aegis**):
 
-nein 1.9.1 pins its own audit-chain and MCP deps — libro `2.11.3`, majra
-`2.13.0`, bote-core `3.8.9`, sigil `3.13.15`, patra `1.16.6` — and
-`cyrius deps` walks that graph. At 1.2.2 each is its package's latest release
-except bote-core, where bote has tagged `3.8.11`. None is referenced by aegis
-source; all are DCE-stripped. Bumping them is nein's call: aegis deliberately
-declares none of them, so bote-core (and the rest) resolve exactly at nein's
-pin.
+nein 1.9.4 pins its own audit-chain and MCP deps — libro `2.15.0`, majra
+`2.13.1`, bote-core `3.9.0`, sigil `3.14.10`, patra `1.17.3` — and
+`cyrius deps` walks that graph. libro asks for sigil `3.14.9`; nein's pin is
+resolved first and is used. None is referenced by aegis source; all are
+DCE-stripped. Bumping them is nein's call: aegis deliberately declares none of
+them, so they resolve exactly at nein's pin.
 `cyrius.lock` commit-pins all seven. aegis declared libro and bote directly at 1.1.4 as a
 workaround for a source-graph walk that `cyrius deps` had not done since
 v5.7.14 anyway; the declarations' only real effect was to pin aegis's own libro
@@ -224,7 +252,8 @@ intentional additions regenerate with `--update` and commit in the same PR.
 See [`roadmap.md`](roadmap.md), organised by release line:
 - **1.3.x** — a daemon run loop (`src/main.cyr` reports nothing of its own yet), and
   the PAM grammar coverage deferred as F-47.
-- **1.4.x** — making the `--agnos` build work at runtime, not just compile.
+- **1.4.x** — what is left on agnos: the suite in CI, files on FAT / exFAT
+  volumes, directory modes, and a source for logged-in sessions.
 - **1.x** — work that waits on a consumer: a real downstream consumer linking
   `src/lib.cyr` (daimon or argonaut; `docs/examples/basic_consumer.cyr` is the
   stand-in), the F-6 fd hand-off, and trace-ID propagation.

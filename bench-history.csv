@@ -32,3 +32,6 @@ date,version,bench,avg_ns,min_ns,max_ns,iterations,notes
 2026-11-04,1.2.2,aegis_next_id,851,841,895,100000,post-P(-1) fixes; timer-floor-subtracted
 2026-11-04,1.2.2,security_event_new,2422,2306,2636,100000,post-P(-1) fixes; timer-floor-subtracted
 2026-11-04,1.2.2,aegis_report_event,2499,2463,2640,50000,post-P(-1) fixes; F-37 skips log lines the bench's SK_ERROR level drops (3381 before); timer-floor-subtracted
+2026-12-24,1.2.3,aegis_next_id,895,863,1055,100000,cyrius 6.7.24; lowest average of 9 runs on a busy host; 1.2.2 run in turn with it: 969; timer-floor-subtracted
+2026-12-24,1.2.3,security_event_new,1446,1399,1704,100000,cyrius 6.7.24; lowest average of 9 runs on a busy host; 1.2.2 run in turn with it: 1570; timer-floor-subtracted
+2026-12-24,1.2.3,aegis_report_event,1516,1462,2118,50000,cyrius 6.7.24; lowest average of 9 runs on a busy host; 1.2.2 run in turn with it: 1641; timer-floor-subtracted

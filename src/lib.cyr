@@ -977,14 +977,13 @@ fn _aegis_ensure_scan_history(d) {
 # See docs/audit/2026-05-10-audit.md F-6 for the CWE-367 / CVE-2025-2425
 # (ESET) / CVE-2025-22224 (VMware) / CVE-2024-50379 (Tomcat) class.
 
-# O_CLOEXEC and O_NONBLOCK are exposed by the cyrius Linux / macOS /
-# aarch64 syscall libs but NOT the agnos syscall lib (agnos uses AO_*
-# flags + a divergent sys_open ABI). Define the stable Linux values on the
-# agnos target so the --agnos cross-build resolves the symbols. Guarded
-# agnos-only: an unconditional def would collide with the stdlib enum on
-# Linux (duplicate symbol). NB this is the compile-readiness gate — the
-# agnos sys_open close-on-exec semantics + arg ABI are a runtime concern
-# handled when the agnos stat path is wired (QEMU/iron step), not here.
+# Every open in src/ goes through the stdlib's file_open. agnos's sys_open
+# takes (name, namelen, AO_* flags), and file_open maps the O_* bits agnos
+# has. It ignores the two below, which agnos does not have, and its stdlib
+# does not define them there, so aegis does: one flag word then serves every
+# target. agnos needs neither. It has no named pipes, and the stdlib starts
+# a program there with descriptors 0, 1 and 2 only. Guarded: elsewhere the
+# stdlib defines both.
 #ifdef CYRIUS_TARGET_AGNOS
 var O_CLOEXEC = 524288;
 var O_NONBLOCK = 2048;
@@ -1039,9 +1038,9 @@ var _aegis_event_torn = 0;
 fn aegis_set_event_sink(path_cstr) {
     aegis_close_event_sink();
     var flags = O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-    var fd = sys_open(path_cstr, flags, 384);
+    var fd = file_open(path_cstr, flags, 384);
     if (fd < 0) { return fd; }
-    var rc = _aegis_event_sink_check(fd);
+    var rc = _aegis_event_sink_check(fd, path_cstr);
     if (rc < 0) {
         sys_close(fd);
         return rc;
@@ -1054,9 +1053,20 @@ fn aegis_set_event_sink(path_cstr) {
 # the stream and append forged records to it. A second link means the path is
 # a hard link to a file kept elsewhere. A non-empty file whose last byte is not
 # a newline ends in a fragment, so the first record must start a new line.
-fn _aegis_event_sink_check(fd) {
+#
+# agnos has no fstat (sys_fstat is -ENOSYS), so there the path is asked again.
+# lstat still reports a link as a link, but if a regular file is swapped in
+# between the open and the lstat, that file is judged and the open one is
+# written. It has no owner to compare either: every process there is uid 0,
+# and the stat record has no uid.
+fn _aegis_event_sink_check(fd, path_cstr) {
     var sb[144];
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_aegis_lstat(path_cstr, &sb) < 0) { return 0 - 22; }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
     if (sys_fstat(fd, &sb) < 0) { return 0 - 22; }
+    #endif
     var mode = load64(&sb + STAT_MODE) & 0xFFFFFFFF;
     if ((mode & 0xF000) != 0x8000) { return 0 - 22; }   # S_IFREG
     #ifndef CYRIUS_TARGET_AGNOS
@@ -1139,13 +1149,23 @@ fn _aegis_event_sink_write(ev) {
 # block this open forever, and the daemon with it. The mode written at
 # out+0 keeps its S_IFMT type bits, so callers can tell a FIFO, socket,
 # device or directory from a regular file.
+#
+# agnos has no fstat, so there the answer is one lstat of the path: a link is
+# refused by its mode. There is no window between two calls, and nothing is
+# lost by not opening the file, because agnos has no read permission to fail.
 fn _aegis_stat_modesize(path_cstr, out) {
-    var fd = sys_open(path_cstr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0);
-    if (fd < 0) { return 0; }
     var sb[144];
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_aegis_lstat(path_cstr, &sb) < 0) { return 0; }
+    if ((load64(&sb + STAT_MODE) & 0xF000) == 0xA000) { return 0; }   # S_IFLNK
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var fd = file_open(path_cstr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0);
+    if (fd < 0) { return 0; }
     var rc = sys_fstat(fd, &sb);
     sys_close(fd);
     if (rc < 0) { return 0; }
+    #endif
     var mode = load64(&sb + STAT_MODE) & 0xFFFFFFFF;
     var size = load64(&sb + STAT_SIZE);
     store64(out,     mode);
@@ -1514,12 +1534,14 @@ fn _aegis_dbdir_world_accessible_finding(label_cstr, path_str, mode) {
     return finding_new(THREAT_HIGH, str_from("database_permissions"), desc, recstr);
 }
 
+# stat, not open: until 1.2.3 a directory that aegis may not list (0733, say)
+# or that is behind a symlink could not be opened here, and passed without a
+# word. The database follows such a link too, and nothing is read or changed
+# through the path.
 fn _aegis_check_dbdir(findings, label_cstr, path_str) {
-    var path_cstr = str_data(path_str);
-    if (_aegis_path_present(path_cstr) == 0) { return 0; }
-    var ms[16];
-    if (_aegis_stat_modesize(path_cstr, &ms) == 0) { return 0; }
-    var mode = load64(&ms);
+    var sb[144];
+    if (xstat(str_data(path_str), &sb) != 0) { return 0; }
+    var mode = load64(&sb + STAT_MODE) & 0xFFFFFFFF;
     if ((mode & 7) != 0) {
         vec_push(findings, _aegis_dbdir_world_accessible_finding(label_cstr, path_str, mode));
     }
@@ -1786,8 +1808,81 @@ fn _aegis_jv_set_cstr(obj, key_cstr, value_cstr) {
 }
 
 fn _aegis_jv_set_str(obj, key_cstr, value_str) {
-    json_v_obj_set(obj, str_from(key_cstr), json_v_str_new(value_str));
+    json_v_obj_set(obj, str_from(key_cstr), _aegis_jv_str(value_str));
     return 0;
+}
+
+# A JSON string from any bytes. JSON text is UTF-8, and bayan refuses a whole
+# document for one byte that is not (1.11.2), while a file name can hold any
+# byte but '/' and NUL. A scan finding that names such a file, copied raw,
+# made a record that aegis's own readers turned away.
+fn _aegis_jv_str(value_str) { return json_v_str_new(_aegis_utf8(value_str)); }
+
+# `s` itself when it is UTF-8, else a copy with each byte that belongs to no
+# UTF-8 sequence replaced by U+FFFD (EF BF BD).
+fn _aegis_utf8(s) {
+    if (s == 0) { return 0; }
+    var d = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    var bad = 0;
+    while (i < n) {
+        var k = _aegis_utf8_len(d, i, n);
+        if (k == 0) {
+            bad = bad + 1;
+            k = 1;
+        }
+        i = i + k;
+    }
+    if (bad == 0) { return s; }
+    var out = alloc(n + bad * 2 + 1);
+    var w = 0;
+    i = 0;
+    while (i < n) {
+        var k = _aegis_utf8_len(d, i, n);
+        if (k == 0) {
+            store8(out + w, 0xEF);
+            store8(out + w + 1, 0xBF);
+            store8(out + w + 2, 0xBD);
+            w = w + 3;
+            i = i + 1;
+        } else {
+            memcpy(out + w, d + i, k);
+            w = w + k;
+            i = i + k;
+        }
+    }
+    store8(out + w, 0);
+    return str_new(out, w);
+}
+
+# Bytes in the UTF-8 sequence that starts at d[i], i < n: 1 to 4, or 0 when
+# none does (RFC 3629: no overlong form, no surrogate, nothing past U+10FFFF).
+fn _aegis_utf8_len(d, i, n) {
+    var c = load8(d + i);
+    if (c < 0x80) { return 1; }
+    if (c < 0xC2) { return 0; }
+    if (c > 0xF4) { return 0; }
+    var k = 2;
+    if (c >= 0xE0) { k = 3; }
+    if (c >= 0xF0) { k = 4; }
+    if (i + k > n) { return 0; }
+    # The second byte's range is narrower after four of the lead bytes.
+    var lo = 0x80;
+    var hi = 0xBF;
+    if (c == 0xE0) { lo = 0xA0; }
+    if (c == 0xED) { hi = 0x9F; }
+    if (c == 0xF0) { lo = 0x90; }
+    if (c == 0xF4) { hi = 0x8F; }
+    var c1 = load8(d + i + 1);
+    if (c1 < lo) { return 0; }
+    if (c1 > hi) { return 0; }
+    var j = 2;
+    while (j < k) {
+        if ((load8(d + i + j) & 0xC0) != 0x80) { return 0; }
+        j = j + 1;
+    }
+    return k;
 }
 
 fn _aegis_jv_set_int(obj, key_cstr, n) {
@@ -1819,7 +1914,7 @@ fn _aegis_jv_get_str(obj, key_cstr) {
 fn _aegis_jv_get_int(obj, key_cstr) {
     var v = bayan_json_v_obj_get_by_cstr(obj, key_cstr);
     if (v == 0) { return 0; }
-    return json_v_int(v);
+    return _aegis_jv_num(v);
 }
 
 # Store a wire bool at `off` only if `key_cstr` is present AND a JSON bool.
@@ -1839,9 +1934,25 @@ fn _aegis_jv_set_bool_into(obj, key_cstr, rec, off) {
 # 1 when a wire value is a JSON number. json_v_int answers 0 for anything
 # else, and 0 is a meaningful setting for several clamped fields (F-33).
 fn _aegis_jv_is_num(v) {
-    if (json_v_is_int(v) == 1) { return 1; }
+    if (_aegis_jv_is_int(v) == 1) { return 1; }
     if (json_v_is_float(v) == 1) { return 1; }
     return 0;
+}
+
+# bayan gives an integer from 2^63 to 2^64-1 a type of its own (1.11.2),
+# for which json_v_is_int is false and json_v_int answers 0.
+fn _aegis_jv_is_int(v) {
+    if (json_v_is_int(v) == 1) { return 1; }
+    if (bayan_json_v_is_uint(v) == 1) { return 1; }
+    return 0;
+}
+
+# A wire number as an i64, 0 for anything else. An integer from 2^63 to
+# 2^64-1 is INT64_MAX, so the clamps cut it to their ceiling. bayan gives a
+# larger one as a float, which json_v_int cuts to INT64_MAX as well.
+fn _aegis_jv_num(v) {
+    if (bayan_json_v_is_uint(v) == 1) { return 0x7FFFFFFFFFFFFFFF; }
+    return json_v_int(v);
 }
 
 fn _aegis_jv_get_bool(obj, key_cstr) {
@@ -2043,18 +2154,20 @@ fn aegis_config_from_json_v(v) {
     # F-4 (auto_release_timeout sentinel collision), F-5 (interval bounds).
     var iv = bayan_json_v_obj_get_by_cstr(v, "periodic_scan_interval_secs");
     if (iv != 0) {
-        if (_aegis_jv_is_num(iv) == 1) { store64(c + 16, _aegis_clamp_interval_secs(json_v_int(iv))); }
+        if (_aegis_jv_is_num(iv) == 1) { store64(c + 16, _aegis_clamp_interval_secs(_aegis_jv_num(iv))); }
     }
     _aegis_jv_set_bool_into(v, "quarantine_on_critical", c, 24);
     _aegis_jv_set_bool_into(v, "quarantine_on_high", c, 32);
     var mev = bayan_json_v_obj_get_by_cstr(v, "max_events");
     if (mev != 0) {
-        if (_aegis_jv_is_num(mev) == 1) { store64(c + 40, _aegis_clamp_max_events(json_v_int(mev))); }
+        if (_aegis_jv_is_num(mev) == 1) { store64(c + 40, _aegis_clamp_max_events(_aegis_jv_num(mev))); }
     }
+    # This field takes an integer and nothing else. A float is none: 3600.5,
+    # and also an integer of 2^64 or more, which bayan gives as a float.
     var arv = bayan_json_v_obj_get_by_cstr(v, "auto_release_timeout_secs");
     var ar = AEGIS_AUTO_RELEASE_NONE;
     if (arv != 0) {
-        if (json_v_is_int(arv) == 1) { ar = _aegis_clamp_auto_release_timeout(json_v_int(arv)); }
+        if (_aegis_jv_is_int(arv) == 1) { ar = _aegis_clamp_auto_release_timeout(_aegis_jv_num(arv)); }
     }
     store64(c + 48, ar);
     return c;
@@ -2104,7 +2217,7 @@ fn dbpolicy_from_json_v(v) {
     _aegis_jv_set_bool_into(v, "audit_ddl", p, 16);
     var mcv = bayan_json_v_obj_get_by_cstr(v, "max_connections_per_agent");
     if (mcv != 0) {
-        if (_aegis_jv_is_num(mcv) == 1) { store64(p + 24, _aegis_clamp_max_conns(json_v_int(mcv))); }
+        if (_aegis_jv_is_num(mcv) == 1) { store64(p + 24, _aegis_clamp_max_conns(_aegis_jv_num(mcv))); }
     }
     _aegis_jv_set_bool_into(v, "check_socket_permissions", p, 32);
     var ktv = bayan_json_v_obj_get_by_cstr(v, "kernel_tuning");
@@ -2193,7 +2306,7 @@ fn quarantine_entry_to_json_v(q) {
     var n = vec_len(events);
     var i = 0;
     while (i < n) {
-        json_v_arr_push(arr, json_v_str_new(vec_get(events, i)));
+        json_v_arr_push(arr, _aegis_jv_str(vec_get(events, i)));
         i = i + 1;
     }
     _aegis_jv_set(v, "events", arr);
@@ -2268,6 +2381,16 @@ fn quarantine_entry_from_json(json_str) {
 
 # ---------- SecurityEvent ---------------------------------------
 
+# Byte order of two cstrs: negative, 0 or positive.
+fn _aegis_cstr_order(a, b) {
+    var i = 0;
+    while (load8(a + i) == load8(b + i)) {
+        if (load8(a + i) == 0) { return 0; }
+        i = i + 1;
+    }
+    return load8(a + i) - load8(b + i);
+}
+
 fn security_event_to_json_v(ev) {
     var v = json_v_obj_new();
     _aegis_jv_set_str(v,  "id",           event_id(ev));
@@ -2286,13 +2409,29 @@ fn security_event_to_json_v(ev) {
     var meta = event_metadata(ev);
     if (meta != 0) {
         var keys = map_keys(meta);
+        # In byte order: map_keys goes by the hash seed, which is another one
+        # in every process.
+        vec_sort_by(keys, &_aegis_cstr_order);
+        var changed = 0;                                # changed keys written so far
         var n = vec_len(keys);
         var i = 0;
         while (i < n) {
             var k = vec_get(keys, i);
-            var val = map_get(meta, k);
-            json_v_obj_set(meta_obj, str_from(k), json_v_str_new(val));
             i = i + 1;
+            var val = map_get(meta, k);
+            var raw = str_from(k);
+            var key = _aegis_utf8(raw);
+            if (key != raw) {
+                # A changed key can equal another one, and bayan refuses a
+                # document with a key twice. A key that was UTF-8 as it stood
+                # keeps its place; of changed keys, the first in byte order.
+                var kc = str_data(key);
+                if (map_has(meta, kc) == 1) { continue; }
+                if (changed == 0) { changed = map_new(); }
+                if (map_has(changed, kc) == 1) { continue; }
+                map_set(changed, kc, 1);
+            }
+            json_v_obj_set(meta_obj, key, _aegis_jv_str(val));
         }
     }
     _aegis_jv_set(v, "metadata", meta_obj);

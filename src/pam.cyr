@@ -17,6 +17,7 @@ include "lib/vec.cyr"
 include "lib/str.cyr"
 include "lib/tagged.cyr"
 include "lib/syscalls.cyr"
+include "lib/io.cyr"
 include "lib/process.cyr"
 include "lib/fs.cyr"
 
@@ -56,14 +57,15 @@ fn pam_read_fd_to_str(fd, cap): i64 {
 # security file that is a weaker policy than the one on disk (F-42: an 8 KB
 # comment pushed a `required pam_deny.so` line past the old cap and the file
 # parsed Ok without it). Refused: a file over `cap`, one that grew past its
-# fstat size while being read, and any read error other than EINTR. The
-# buffer is sized from fstat, so a large cap costs nothing for small files.
+# size while being read, one with no size (a pipe), and any read error other
+# than EINTR. The buffer is sized from the file, so a large cap costs nothing
+# for small files. The size is where a seek to the end lands: agnos has no
+# fstat. Reading starts at the beginning, wherever `fd` stood.
 fn _pam_read_whole(fd, cap): i64 {
-    var sb[144];
-    if (sys_fstat(fd, &sb) < 0) { return 0; }
-    var size = load64(&sb + STAT_SIZE);
+    var size = sys_lseek(fd, 0, 2);                     # SEEK_END
     if (size < 0) { return 0; }
     if (size > cap) { return 0; }
+    if (sys_lseek(fd, 0, 0) != 0) { return 0; }         # SEEK_SET
     var buf = alloc(size + 2);
     var total = 0;
     var rgo = 1;
@@ -91,7 +93,7 @@ var _PAM_SERVICE_MAX = 262144;
 var _PAM_PASSWD_MAX = 16777216;
 
 # Cap on `who` capture. The buffer is allocated at cap+1 so the NUL
-# terminator below always lands inside the allocation — run_capture can
+# terminator below always lands inside the allocation: the capture can
 # return exactly `cap`.
 var _PAM_WHO_CAP = 16384;
 
@@ -166,7 +168,6 @@ fn _pam_valid_service_name(name_cstr): i64 {
     return 1;
 }
 
-# Every byte of `sv` is an ASCII digit.
 # A uid / gid as the kernel holds one: 1–10 decimal digits, at most
 # 4294967294 ((uid_t)-1 is the "no change" sentinel). Digits alone were not
 # enough (F-43): str_to_int wraps, so 18446744073709551616 parsed as uid 0 —
@@ -178,6 +179,7 @@ fn _pam_id_ok(sv): i64 {
     return 1;
 }
 
+# 1 when `sv` is not empty and every byte of it is an ASCII digit.
 fn _pam_all_digits(sv): i64 {
     var n = str_len(sv);
     if (n == 0) { return 0; }
@@ -777,10 +779,18 @@ fn pam_parse_config(content): i64 {
 # List PAM services (read /etc/pam.d/ directory)
 # ================================================================
 
-# Returns Result: Ok(vec_of_Str) — filenames in /etc/pam.d/.
-fn pam_list_services(): i64 {
-    var pam_dir = str_from("/etc/pam.d");
-    var entries = dir_list(pam_dir);
+# Returns Result: Ok(vec_of_Str) — filenames in /etc/pam.d/ — or Err when
+# there is no such directory or it cannot be read.
+fn pam_list_services(): i64 { return _pam_services_in("/etc/pam.d"); }
+
+# The names in the directory at `dir_cstr`. One that cannot be read, or not to
+# its end, is an error, not a host without services: until 1.2.3 this used
+# dir_list, which answers an empty vec for it.
+fn _pam_services_in(dir_cstr): i64 {
+    var entries = vec_new();
+    if (dir_list_checked(str_from(dir_cstr), entries) < 0) {
+        return stik_err_io("failed to read the PAM service directory");
+    }
     return Ok(entries);
 }
 
@@ -802,11 +812,14 @@ fn pam_read_service_config(service_name): i64 {
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "/etc/pam.d/");
     str_builder_add_cstr(sb, service_name);
-    var path = str_builder_build(sb);
+    return _pam_rules_in(str_cstr(str_builder_build(sb)));
+}
 
+# The rules in the service file at `path_cstr`: Ok(vec_of_rules) or Err.
+fn _pam_rules_in(path_cstr): i64 {
     # O_NOFOLLOW mirrors the F-6 scanner fix: a symlink planted at
     # /etc/pam.d/<name> must not redirect the read.
-    var fd = sys_open(str_data(path), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+    var fd = file_open(path_cstr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
     if (fd < 0) {
         return stik_err_io("failed to open PAM config file");
     }
@@ -826,8 +839,11 @@ fn pam_read_service_config(service_name): i64 {
 
 # Read /etc/passwd and return vec of UserInfo pointers.
 # Returns Result: Ok(vec) or Err.
-fn pam_list_users(): i64 {
-    var fd = sys_open("/etc/passwd", O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+fn pam_list_users(): i64 { return _pam_users_in("/etc/passwd"); }
+
+# The users in the passwd file at `path_cstr`: Ok(vec) or Err.
+fn _pam_users_in(path_cstr): i64 {
+    var fd = file_open(path_cstr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
     if (fd < 0) {
         return stik_err_io("failed to open /etc/passwd");
     }
@@ -868,21 +884,49 @@ fn pam_list_users(): i64 {
 # ================================================================
 
 # Run `who` and parse output into vec of SessionInfo.
-# Returns Result: Ok(vec) or Err.
-fn pam_list_sessions(): i64 {
-    # cap+1: run_capture fills up to `cap` and returns exactly that on a full
+# Returns Result: Ok(vec) or Err. In a process that ignores SIGCHLD nobody
+# logged in is an Err too: how `who` ended is not seen there, and it printed
+# nothing.
+fn pam_list_sessions(): i64 { return _pam_sessions_from("/usr/bin/who"); }
+
+# The sessions that the program at `who_cstr` prints. A program that is
+# missing or fails is an error, not a host with nobody logged in: until
+# 1.2.3 this used run_capture, which drops the exit status.
+fn _pam_sessions_from(who_cstr): i64 {
+    # cap+1: the capture fills up to `cap` and returns exactly that on a full
     # buffer, so the NUL below would land one byte past a cap-sized
     # allocation. pam_read_fd_to_str already allocates cap+1; this site did
     # not.
     var buf = alloc(_PAM_WHO_CAP + 1);
-    var rtag, nbytes = run_capture("/usr/bin/who", 0, 0, buf, _PAM_WHO_CAP);
-    if (is_err_result(rtag) == 1) {
+    var args = vec_new();
+    vec_push(args, who_cstr);
+    var status[16];                                     # exit code, signalled
+    var nbytes = exec_capture_status(args, buf, _PAM_WHO_CAP, &status);
+    if (_pam_who_failed(nbytes, load64(&status)) == 1) {
         return stik_err_io("failed to run who command");
     }
     store8(buf + nbytes, 0);
     var output = str_new(buf, nbytes);
     var sessions = pam_parse_who_output(output);
     return Ok(sessions);
+}
+
+# Did the run fail? `nbytes` and `code` are what exec_capture_status
+# answers: bytes captured (negative: nothing ran), and the exit code, 128 +
+# signal, -2 at the caller's deadline or -1 when the end was not seen.
+fn _pam_who_failed(nbytes, code): i64 {
+    if (nbytes < 0) { return 1; }
+    # The buffer is full, so the capture stopped reading and the program may
+    # have died of SIGPIPE: that is ours, not a failure of `who`.
+    if (nbytes >= _PAM_WHO_CAP) { return 0; }
+    if (code == 0) { return 0; }
+    # A process that ignores SIGCHLD never sees how a child ends. What `who`
+    # printed is then the only sign that it ran, and with nobody logged in it
+    # prints nothing, which reads as a failure here.
+    if (code == 0 - 1) {
+        if (nbytes > 0) { return 0; }
+    }
+    return 1;
 }
 
 # ================================================================
@@ -1022,8 +1066,13 @@ fn pam_validate_rule(rule): i64 {
 fn pam_get_user_info(username): i64 {
     var vtag, verr = pam_validate_username(username);
     if (is_err_result(vtag) == 1) { return Err(verr); }
+    return _pam_user_in("/etc/passwd", username);
+}
 
-    var fd = sys_open("/etc/passwd", O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+# The user `username` in the passwd file at `path_cstr`: Ok(user_info_ptr) or
+# Err.
+fn _pam_user_in(path_cstr, username): i64 {
+    var fd = file_open(path_cstr, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
     if (fd < 0) {
         return stik_err_io("failed to open /etc/passwd");
     }

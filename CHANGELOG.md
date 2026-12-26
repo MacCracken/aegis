@@ -7,6 +7,128 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-24
+
+cyrius 6.7.24, every direct dependency at its latest release, and repairs. The
+scanners, the event sink and the PAM reads work on agnos; before, each refused
+every file there. The x86_64 binary attached to a release is the daemon; it was
+the fuzz harness. The 217-fn public surface and the shape of every record are
+unchanged.
+
+### Fixed
+
+- **The x86_64 binary of every release was the fuzz harness.** `release.yml`
+  built `tests/aegis.fcyr` into `build/aegis` after the daemon, and shipped
+  that file. All 27 releases on GitHub, 0.5.0 to 1.2.2, have it: the x86_64
+  file holds the harness's `fuzz: ok` and not the daemon's `aegis ready`. The
+  aarch64 files are the daemon. The workflows and `scripts/audit.sh` now build
+  the harnesses under other names, and the release stops unless both binaries
+  are the daemon. **If you downloaded `aegis-<version>-x86_64-linux`, replace
+  it with this release's.**
+- **agnos: aegis reads files.** Opens passed Linux's arguments to agnos's
+  `sys_open`, and three paths needed an `fstat` that agnos does not have. Every
+  scan found `unreadable_metadata`, `aegis_set_event_sink` refused every path,
+  and `pam_list_users`, `pam_get_user_info` and `pam_read_service_config`
+  answered Err. Opens now go through the stdlib's `file_open`, the PAM reads
+  take the size from a seek, and the scanner and the sink ask `lstat`. On
+  agnos the sink's check is on the path, not on the open file, so a regular
+  file swapped in between the open and the check is not noticed there
+  (SECURITY.md). Linux is unchanged.
+- **Text that is not UTF-8 no longer makes a record that cannot be read
+  back.** A file name can hold any byte, and a finding or an event copied it
+  into the JSON as it was. The readers refuse such a document since this
+  release (below). Each byte that belongs to no UTF-8 sequence is now written
+  as U+FFFD, in string fields, linked event ids, and metadata keys and values.
+  When metadata keys become equal this way, one is kept: the key that was
+  UTF-8 already, or else the one whose bytes sort first.
+- **`pam_list_sessions` answers Err when `/usr/bin/who` is missing or fails.**
+  It answered Ok with no sessions. One case is new: in a process that ignores
+  SIGCHLD, a host with nobody logged in is an Err too, and was Ok. The exit
+  status of `who` cannot be seen there, and it prints nothing.
+- **`pam_list_services` answers Err when `/etc/pam.d` is missing or cannot be
+  read.** It answered Ok with no services.
+- **The database check judges a data directory that aegis may not list, or
+  that is behind a symlink.** It opened the directory to read its mode, both
+  kinds failed to open, and the check passed without a finding. It now asks
+  `stat`. A directory with mode 0733 is one case: others may write to it. The
+  check works on agnos now too, and there every data directory made on ext2 or
+  ZFS is a finding: agnos makes each directory 0755, whatever mode is asked
+  for, and its `chmod` does nothing (roadmap, 1.4.x). 1.2.2 reported none.
+- **An integer outside the i64 range no longer refuses the whole document.** In
+  a config or a policy, one of 2^63 or more is cut to the field's ceiling, as
+  2^63-1 is; one below -2^63 reads like any other negative number. A count in
+  the stats of 2^63 or more reads as 2^63-1. The exception is
+  `auto_release_timeout_secs`, which takes integers only: 2^63 to 2^64-1 is cut
+  to its ceiling of one year, but the JSON reader gives a larger integer as a
+  float, and that means "never released", as `1e19` and `3600.5` already did.
+
+### Changed
+
+- **Toolchain `6.7.18` to `6.7.24`.** Its stdlib changes what the readers
+  accept:
+  - **Timestamps are read as RFC 3339.** An offset counts:
+    `2026-03-06T10:30:00+01:00` is now 09:30 UTC, and was read as 10:30. A
+    timestamp with no zone, with a space for the `T`, or with a date that does
+    not exist (30 February) is now unreadable (`-1`), and was accepted. A date
+    before 1970 is now negative. Its year was dropped before, and it read as
+    the seconds since 1 January of that year: `1969-07-20T20:17:40Z` was
+    17353060 and is -14182940. An `auto_release_at` that cannot be read still
+    means the agent is never released automatically. aegis writes `...Z`, so
+    its own records read as before.
+  - **A document with bytes that are not UTF-8, a raw control byte inside a
+    string, or a number past the f64 range (`1e400`) is refused**: the
+    `*_from_json` functions return 0. That includes records with such text that
+    1.2.2 and older wrote to an event log.
+  - **`-0` is a float, no longer the integer 0.** `auto_release_timeout_secs`
+    takes integers only, so `-0` there now means "never released"; it was 0,
+    a release at the next check. The other number fields still read it as 0.
+  - **Log lines escape control bytes.** A path with a newline is logged as
+    `\n`, and could start a line of its own before.
+- **An event's metadata is written in the byte order of its keys.** The order
+  came from a hash seed that is new in every process, so the same event could
+  be written as a different text from run to run.
+- **agnostik `2.0.0` to `2.0.1`, nein `1.9.1` to `1.9.4`**, each its latest
+  release. nein brings libro 2.15.0, majra 2.13.1, bote-core 3.9.0, sigil
+  3.14.10 and patra 1.17.3. The rulesets of the three firewall builders are
+  the same bytes as before. Each build prints one warning, because the
+  toolchain bundles sigil 3.14.9; aegis calls nothing in sigil.
+- **`cyrius.lock` regenerated**: 65 files and 7 commits. It was 70 files; the
+  seven `lib/unicode/` tables are gone, and `alloc_scope.cyr` and `cpuid.cyr`
+  are new.
+- **The daemon is 45,752 bytes on x86_64** (676,784 in 1.2.2) **and 2,556,600
+  on aarch64** (3,420,808), all built with `CYRIUS_DCE=1`.
+- **CI and the release download the cyrius installer first and then run it.**
+  In `curl | sh` a failed download is an empty script, which succeeds.
+- **CI and `scripts/audit.sh` build the daemon and the test suite for agnos.**
+  This compiles them; it does not run them.
+- **`scripts/audit.sh` fails when a build fails.** The status it looked at was
+  that of `tail`, and the gates after it ran the binary of an earlier build.
+- **The fuzz harness also writes 20,000 findings with random text** and fails
+  when one does not read back.
+- **The LICENSE notice says version 3 only**, as the manifest and the README
+  always did.
+
+### Verified
+
+- **`./scripts/audit.sh` green on every gate.** Tests 646 / 646 on x86_64 and
+  under qemu-aarch64 (533 in 1.2.2).
+- **The suite built for agnos passes 623 / 623** on the agnos 1.58.2 kernel in
+  QEMU. The other 23 assertions are left out of that build: they need a pipe
+  that a seek refuses, a named pipe, a UNIX socket, a directory mode or a
+  shell. The daemon starts there and prints `aegis ready`.
+- **Rendered rulesets pass `nft -c`**: hardened host, IPv4 and IPv6 isolate,
+  IPv4 and IPv6 rate limit.
+- **Benchmarks, lowest average of nine runs each, alternating with 1.2.2 on a
+  busy host** (1.2.2 in parentheses):
+
+  | Benchmark | Time |
+  |---|---|
+  | `aegis_next_id` | 0.895 µs (0.969) |
+  | `security_event_new` | 1.446 µs (1.570) |
+  | `aegis_report_event` | 1.516 µs (1.641) |
+  | one event with two metadata keys to JSON | 4.139 µs (12.623) |
+  | the same event from JSON | 5.173 µs (10.218) |
+
 ## [1.2.2] - 2026-11-04
 
 The third P(-1) hardening pass, paired with the 1.2.x minor, and a

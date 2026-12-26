@@ -4,8 +4,8 @@ Thanks for your interest. Aegis is the security daemon for the AGNOS stack — k
 
 ## Prerequisites
 
-- [Cyrius](https://github.com/MacCracken/cyrius) toolchain pinned in `cyrius.cyml [package].cyrius` (currently `6.7.18`)
-- Linux x86_64 for now; aarch64 cross-build is best-effort in CI
+- [Cyrius](https://github.com/MacCracken/cyrius) toolchain pinned in `cyrius.cyml [package].cyrius` (currently `6.7.24`)
+- Linux x86_64. CI also runs the test suite on aarch64 under qemu-user, and compiles the daemon and the suite for agnos
 
 ## Workflow
 
@@ -44,7 +44,8 @@ Thanks for your interest. Aegis is the security daemon for the AGNOS stack — k
 - **Cstr-keyed maps use `map_new()`. Str-keyed use `map_new_str()`. They are not interchangeable** — feeding a cstr to a `map_new_str()` map segfaults silently. See `docs/architecture/001-cyrius-port-gaps.md`.
 - **Records are byte-offset layouts.** Document the offsets in the comment above the constructor.
 - **Sentinels**: `0` for None / absent pointer; `-1` for None on i64 timestamps where 0 is a valid value (e.g. `auto_release_timeout_secs`).
-- **No `vec_remove(v, 0)` loops.** Drain-the-front is O(n²); rebuild a new vec with the kept suffix instead (see `_aegis_prune_events`).
+- **No `vec_remove(v, 0)` loops.** Drain-the-front is O(n²); rebuild a new vec with the kept suffix instead, or use the ring buffer (`aegis_ring_*`, ADR 0005).
+- **Open files with `file_open`, not `sys_open`.** agnos's `sys_open` takes other arguments in the same number, so the compiler does not notice. agnos has no `fstat` either: see `_aegis_stat_modesize` for the pattern.
 - **Tests run in sequence.** If a test creates a tmp file, unlink it first and unlink it after.
 
 ## Adding a Daemon Method

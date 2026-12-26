@@ -49,9 +49,13 @@ jobs:
         # `cyrius` (front-end) over `cycc` (codegen); arch-peer includes
         # (e.g. syscalls_x86_64_linux.cyr) resolve against the versioned
         # lib path. `>> $GITHUB_PATH` only affects subsequent steps.
+        # Download first, then run: piped into `sh`, a failed download is an
+        # empty script that exits 0, and the job stops later at
+        # "cyrius: not found".
         run: |
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="${{ needs.setup.outputs.cyrius_version }}" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="${{ needs.setup.outputs.cyrius_version }}" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain
@@ -152,6 +156,17 @@ jobs:
             echo "ERROR: build/aegis-aarch64 is not an aarch64 ELF"; exit 1; }
           echo "aegis-aarch64: $(wc -c < build/aegis-aarch64) bytes"
 
+      - name: Cross-build agnos
+        # The daemon and the test suite. This only compiles. A call whose
+        # agnos form takes another number of arguments stops here; one with
+        # the same number (sys_open) does not, so open files with file_open.
+        # Running the suite takes an agnos kernel (docs/development/roadmap.md,
+        # 1.4.x).
+        run: |
+          CYRIUS_DCE=1 cyrius build --agnos src/main.cyr build/aegis-agnos
+          CYRIUS_DCE=1 cyrius build --agnos tests/aegis.tcyr build/aegis-tests-agnos
+          echo "aegis-agnos: $(wc -c < build/aegis-agnos) bytes"
+
       - name: Smoke test
         run: |
           ./build/aegis | tee /tmp/smoke_output
@@ -192,12 +207,14 @@ jobs:
           done
 
       - name: Fuzz
+        # Not into build/: tests/aegis.fcyr and tests/aegis.bcyr would land
+        # on build/aegis, the daemon.
         run: |
           for f in tests/*.fcyr; do
             [ -f "$f" ] || continue
             name=$(basename "$f" .fcyr)
-            CYRIUS_DCE=1 cyrius build "$f" "build/$name"
-            timeout 10 "build/$name" || { echo "FUZZ CRASH: $name"; exit 1; }
+            CYRIUS_DCE=1 cyrius build "$f" "/tmp/ci_fuzz_$name"
+            timeout 10 "/tmp/ci_fuzz_$name" || { echo "FUZZ CRASH: $name"; exit 1; }
             echo "  $name: ok"
           done
 
@@ -206,8 +223,8 @@ jobs:
           for b in tests/*.bcyr; do
             [ -f "$b" ] || continue
             name=$(basename "$b" .bcyr)
-            CYRIUS_DCE=1 cyrius build "$b" "build/$name"
-            "build/$name"
+            CYRIUS_DCE=1 cyrius build "$b" "/tmp/ci_bench_$name"
+            "/tmp/ci_bench_$name"
           done
 
   security:

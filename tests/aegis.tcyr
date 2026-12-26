@@ -350,15 +350,18 @@ fn test_auto_release_no_timeout_set() {
 # functionality"). Inline here so tests can write/chmod/unlink
 # real files for the world-writable / empty-binary scan paths.
 # ================================================================
+# The mode is given to the create and set again after it: on Linux the umask
+# cuts the first, and on agnos, which has no umask, chmod does nothing.
 fn _tmp_write(path_cstr, content_cstr, mode) {
-    var len = strlen(content_cstr);
-    file_write_all(path_cstr, content_cstr, len);
+    var fd = file_open(path_cstr, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    file_write(fd, content_cstr, strlen(content_cstr));
+    file_close(fd);
     sys_chmod(path_cstr, mode);
     return 0;
 }
 
 fn _tmp_unlink(path_cstr) {
-    sys_unlink(path_cstr);
+    xunlink(path_cstr);
     return 0;
 }
 
@@ -563,8 +566,10 @@ fn test_database_integrity_check_records_scan() {
 
 fn test_database_integrity_world_accessible_dir() {
     test_group("database_integrity_world_accessible_dir");
+    # agnos makes every directory 0755 and its chmod changes nothing: others
+    # may enter this one there too.
     var pgdir = "/tmp/aegis_pgdata_test";
-    sys_mkdir(pgdir, 0x1FF);  # 0o777 — world rwx
+    xmkdir(pgdir, 0x1FF);  # 0o777 — world rwx
     sys_chmod(pgdir, 0x1FF);
     var d = aegis_new(aegis_config_default());
     var p = database_security_policy_default();
@@ -574,7 +579,7 @@ fn test_database_integrity_world_accessible_dir() {
     var findings = aegis_check_database_integrity(d, p);
     assert_eq(_findings_have_category(findings, "database_permissions"), 1,
       "world-accessible pgdir flagged as database_permissions");
-    sys_rmdir(pgdir);
+    xrmdir(pgdir);
     return 0;
 }
 
@@ -955,6 +960,9 @@ fn main() {
     # never calls those, so test stderr stays clean. Span tracing
     # is gated by `_aegis_span_enter` once the level is below SK_INFO.
     sakshi_set_level(SK_ERROR);
+    #ifdef CYRIUS_TARGET_AGNOS
+    xmkdir_p("/tmp", 0x1FF);                             # a bare agnos disk has none
+    #endif
     test_threat_level_labels();
     test_threat_level_ordering();
     test_event_type_labels();
@@ -1080,6 +1088,15 @@ fn main() {
     test_p122_pam_id_range();
     test_p122_pam_rule_ranges();
     test_p122_pam_read_whole();
+    test_json_timestamps_rfc3339();
+    test_json_numbers_past_i64();
+    test_json_text_not_utf8();
+    test_json_metadata_order();
+    test_pam_sessions_who_failure();
+    test_pam_services_unreadable_dir();
+    test_pam_reads_files();
+    test_pam_reads_the_hosts_files();
+    test_database_integrity_dir_not_openable();
     return assert_summary();
 }
 
@@ -1403,8 +1420,8 @@ fn test_p1_scan_refuses_to_follow_symlink() {
     _tmp_unlink(target);
     _tmp_unlink(link);
     _tmp_write(target, "binary-content", 0x1A4); # 0o644
-    var rc = sys_symlink(target, link);
-    assert_eq(rc, 0, "sys_symlink succeeded");
+    var rc = xsymlink(target, link);
+    assert_eq(rc, 0, "symlink created");
 
     var d = aegis_new(aegis_config_default());
 
@@ -1727,7 +1744,7 @@ fn test_event_sink_ndjson() {
     assert_eq(aegis_event_sink_active(), 0, "no sink is configured by default");
 
     var path = "/tmp/aegis-sink-test.jsonl";
-    sys_unlink(path);
+    _tmp_unlink(path);
     assert_eq(aegis_set_event_sink(path), 0, "sink opens");
     assert_eq(aegis_event_sink_active(), 1, "sink reports active");
 
@@ -1769,7 +1786,7 @@ fn test_event_sink_ndjson() {
     var n2 = file_read_all(path, &buf2, 8191);
     assert(n2 > n, "reopening appends rather than truncating");
 
-    sys_unlink(path);
+    _tmp_unlink(path);
     return 0;
 }
 
@@ -1840,14 +1857,17 @@ fn test_p122_event_sink_refuses_unsafe_paths() {
     _tmp_unlink(hard);
     _tmp_write(target, "{}\n", 0x180);
 
-    assert_eq(sys_symlink(target, link), 0, "symlink created");
+    assert_eq(xsymlink(target, link), 0, "symlink created");
     assert(aegis_set_event_sink(link) < 0, "symlink at the sink path refused (F-29)");
     assert_eq(aegis_event_sink_active(), 0, "no sink after a refusal");
 
+    #ifndef CYRIUS_TARGET_AGNOS                          # agnos has no FIFOs
     assert_eq(sys_mknodat(0 - 100, fifo, 4096 | 0x180, 0), 0, "fifo created");
     assert(aegis_set_event_sink(fifo) < 0, "FIFO refused, and the open did not block");
+    #endif
+    assert(aegis_set_event_sink("/tmp") < 0, "a directory refused");
 
-    assert_eq(sys_link(target, hard), 0, "hard link created");
+    assert_eq(xlink(target, hard), 0, "hard link created");
     assert(aegis_set_event_sink(hard) < 0, "a path with a second link refused");
     _tmp_unlink(hard);
 
@@ -1901,6 +1921,7 @@ fn test_p122_scan_non_regular_paths() {
     _tmp_unlink(fifo);
     _tmp_unlink(dangling);
     _tmp_unlink(nowhere);
+    #ifndef CYRIUS_TARGET_AGNOS                          # agnos has no FIFOs
     assert_eq(sys_mknodat(0 - 100, fifo, 4096 | 0x1A4, 0), 0, "fifo created");
     var r1 = aegis_scan_agent(d, "agent-fifo", fifo);
     assert_eq(_findings_have_category(scan_findings(r1), "not_regular_file"), 1,
@@ -1908,11 +1929,12 @@ fn test_p122_scan_non_regular_paths() {
     var r2 = aegis_scan_package(d, fifo);
     assert_eq(_findings_have_category(scan_findings(r2), "not_regular_file"), 1,
       "a FIFO package too");
+    #endif
     var r3 = aegis_scan_agent(d, "agent-dir", "/tmp");
     assert_eq(scan_clean(r3), 0, "a directory no longer scans clean");
     assert_eq(_findings_have_category(scan_findings(r3), "not_regular_file"), 1,
       "a directory is not_regular_file");
-    assert_eq(sys_symlink(nowhere, dangling), 0, "dangling symlink created");
+    assert_eq(xsymlink(nowhere, dangling), 0, "dangling symlink created");
     var r4 = aegis_scan_agent(d, "agent-dangling", dangling);
     assert_eq(_findings_have_category(scan_findings(r4), "unreadable_metadata"), 1,
       "a dangling symlink is there but unreadable");
@@ -1927,6 +1949,7 @@ fn test_p122_scan_non_regular_paths() {
 # F-32: open(2) on a UNIX socket fails with ENXIO, so the check never fired.
 fn test_p122_socket_check_fires() {
     test_group("p122_socket_check_fires");
+    #ifndef CYRIUS_TARGET_AGNOS                          # agnos has no UNIX sockets
     var path = "/tmp/aegis_p122.sock";
     _tmp_unlink(path);
     var fd = sys_socket(1, 1, 0);                       # AF_UNIX, SOCK_STREAM
@@ -1946,11 +1969,12 @@ fn test_p122_socket_check_fires() {
     var f2 = vec_new();
     _aegis_check_socket_at(f2, path);
     assert_eq(vec_len(f2), 0, "an owner-only socket is not");
+    sys_close(fd);
+    _tmp_unlink(path);
+    #endif
     var f3 = vec_new();
     _aegis_check_socket_at(f3, "/tmp");
     assert_eq(vec_len(f3), 0, "a non-socket is not judged");
-    sys_close(fd);
-    _tmp_unlink(path);
     return 0;
 }
 
@@ -2100,15 +2124,395 @@ fn test_p122_pam_read_whole() {
     var path = "/tmp/aegis_p122_pamread";
     _tmp_unlink(path);
     _tmp_write(path, "0123456789", 0x1A4);
-    var fd = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
+    var fd = file_open(path, O_RDONLY | O_CLOEXEC, 0);
     var s1 = _pam_read_whole(fd, 10);
     sys_close(fd);
     assert_neq(s1, 0, "a file at the cap is read");
     assert_eq(str_len(s1), 10, "whole");
-    var fd2 = sys_open(path, O_RDONLY | O_CLOEXEC, 0);
+    var fd2 = file_open(path, O_RDONLY | O_CLOEXEC, 0);
     assert_eq(_pam_read_whole(fd2, 9), 0, "a file over the cap is refused, not truncated (F-42)");
+    var s3 = _pam_read_whole(fd2, 10);
+    assert_neq(s3, 0, "the same descriptor is read again after a refusal");
+    assert_streq(str_data(s3), "0123456789", "from the start of the file");
     sys_close(fd2);
     _tmp_unlink(path);
+    #ifndef CYRIUS_TARGET_AGNOS
+    var fds[8];
+    assert_eq(sys_pipe(&fds), 0, "pipe made");
+    sys_close(load32(&fds + 4));
+    assert_eq(_pam_read_whole(load32(&fds), 10), 0, "a pipe has no size: refused");
+    sys_close(load32(&fds));
+    #endif
+    return 0;
+}
+
+# ================================================================
+# The stdlib of cyrius 6.7.24: stricter timestamps and JSON
+# ================================================================
+
+fn _event_ts_from(ts_cstr) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"timestamp\":\"");
+    str_builder_add_cstr(sb, ts_cstr);
+    str_builder_add_cstr(sb, "\"}");
+    return event_timestamp(security_event_from_json(str_builder_build(sb)));
+}
+
+# A timestamp from the wire is RFC 3339, so its zone counts. Until 1.2.3 the
+# zone was not read, and an event stamped +01:00 landed an hour late.
+fn test_json_timestamps_rfc3339() {
+    test_group("json_timestamps_rfc3339");
+    assert_eq(_event_ts_from("2026-03-06T10:30:00Z"), 1772793000, "UTC");
+    assert_eq(_event_ts_from("2026-03-06T10:30:00+01:00"), 1772789400, "+01:00 is an hour earlier");
+    assert_eq(_event_ts_from("2026-03-06T10:30:00-08:00"), 1772821800, "-08:00 is eight hours later");
+    assert_eq(_event_ts_from("2026-03-06T10:30:00.999Z"), 1772793000, "a fraction is dropped");
+    assert_eq(_event_ts_from("2026-03-06T10:30:00"), 0 - 1, "no zone: not a timestamp");
+    assert_eq(_event_ts_from("2026-02-30T10:30:00Z"), 0 - 1, "30 February: not a timestamp");
+
+    var r = scan_result_from_json(str_from("{\"scanned_at\":\"2026-03-06T10:30:00+01:00\"}"));
+    assert_eq(scan_scanned_at(r), 1772789400, "a scan result reads the zone too");
+    var q = quarantine_entry_from_json(str_from("{\"quarantined_at\":\"2026-03-06T10:30:00+01:00\"," +
+        "\"auto_release_at\":\"2026-03-06T11:30:00+01:00\"}"));
+    assert_eq(q_quarantined_at(q), 1772789400, "and a quarantine entry");
+    assert_eq(q_auto_release_at(q), 1772793000, "and its release time");
+    var q2 = quarantine_entry_from_json(str_from("{\"auto_release_at\":\"2026-03-06T10:30:00\"}"));
+    assert_eq(q_auto_release_at(q2), AEGIS_AUTO_RELEASE_NONE, "a release time that does not parse never comes");
+    return 0;
+}
+
+fn _config_with(key_value_cstr) {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{");
+    str_builder_add_cstr(sb, key_value_cstr);
+    str_builder_add_cstr(sb, "}");
+    return aegis_config_from_json(str_builder_build(sb));
+}
+
+# An integer past the i64 range is a number that is too large, like the ones
+# on both sides of it (2^63-1 is an i64, 2^64 a float).
+fn test_json_numbers_past_i64() {
+    test_group("json_numbers_past_i64");
+    assert_eq(aegis_config_max_events(_config_with("\"max_events\":9223372036854775807")), 1000000,
+      "2^63-1 is cut to the ceiling");
+    assert_eq(aegis_config_max_events(_config_with("\"max_events\":9223372036854775808")), 1000000,
+      "2^63 too");
+    assert_eq(aegis_config_max_events(_config_with("\"max_events\":18446744073709551615")), 1000000,
+      "2^64-1 too");
+    assert_eq(aegis_config_max_events(_config_with("\"max_events\":18446744073709551616")), 1000000,
+      "2^64 too");
+    assert_eq(aegis_config_periodic_scan_interval_secs(
+        _config_with("\"periodic_scan_interval_secs\":9223372036854775808")), 31536000,
+      "the scan interval's ceiling is a year");
+    assert_eq(aegis_config_auto_release_timeout_secs(
+        _config_with("\"auto_release_timeout_secs\":18446744073709551615")), 31536000,
+      "the release timeout's too: 2^64-1 is not the -1 that means none");
+    # The one field that takes no float, and 2^64 comes as one.
+    assert_eq(aegis_config_auto_release_timeout_secs(
+        _config_with("\"auto_release_timeout_secs\":18446744073709551616")), AEGIS_AUTO_RELEASE_NONE,
+      "2^64 in the release timeout is none: never released");
+    assert_eq(aegis_config_auto_release_timeout_secs(
+        _config_with("\"auto_release_timeout_secs\":3600.5")), AEGIS_AUTO_RELEASE_NONE,
+      "as a fraction is");
+    var p = dbpolicy_from_json(str_from("{\"max_connections_per_agent\":9223372036854775808}"));
+    assert_eq(dbpolicy_max_connections_per_agent(p), 65535, "the connection ceiling holds");
+    var st = aegis_stats_from_json(str_from("{\"total_events\":9223372036854775808}"));
+    assert_eq(stats_total_events(st), 0x7FFFFFFFFFFFFFFF, "a count past i64 is the largest i64");
+    return 0;
+}
+
+fn _utf8_of(in_cstr, want_cstr, name) {
+    return assert_streq(str_data(_aegis_utf8(str_from(in_cstr))), want_cstr, name);
+}
+
+# What aegis writes must be JSON, and JSON is UTF-8. A file name need not be.
+fn test_json_text_not_utf8() {
+    test_group("json_text_not_utf8");
+    _utf8_of("plain\x01\x7F", "plain\x01\x7F", "ASCII is kept, DEL too");
+    var good = str_from("\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x94\x92");
+    assert_eq(_aegis_utf8(good), good, "2, 3 and 4 byte sequences: the same Str comes back");
+    var edge = str_from("\xC2\x80\xE0\xA0\x80\xED\x9F\xBF\xEE\x80\x80\xF0\x90\x80\x80\xF4\x8F\xBF\xBF");
+    assert_eq(_aegis_utf8(edge), edge, "the first and last of each range are kept");
+    _utf8_of("a\xFFb", "a\xEF\xBF\xBDb", "0xFF is replaced");
+    _utf8_of("a\x80", "a\xEF\xBF\xBD", "a continuation byte alone");
+    _utf8_of("\xC1\xBF", "\xEF\xBF\xBD\xEF\xBF\xBD", "an overlong 2 byte form");
+    _utf8_of("\xE0\x9F\xBF", "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", "an overlong 3 byte form");
+    _utf8_of("\xED\xA0\x80", "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", "a surrogate");
+    _utf8_of("\xF0\x8F\xBF\xBFz", "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBDz", "an overlong 4 byte form");
+    _utf8_of("\xF4\x90\x80\x80", "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", "past U+10FFFF");
+    _utf8_of("\xF5\x80\x80\x80", "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", "a lead byte no sequence has");
+    _utf8_of("a\xE2\x82", "a\xEF\xBF\xBD\xEF\xBF\xBD", "the text ends inside a sequence");
+    _utf8_of("\xC3(", "\xEF\xBF\xBD(", "the second byte is no continuation");
+    _utf8_of("\xE2\x82(", "\xEF\xBF\xBD\xEF\xBF\xBD(", "nor is the third");
+    var cut = _aegis_utf8(str_new("a\xE2\x82\xAC", 3));
+    assert_eq(str_len(cut), 7, "a Str that ends before the sequence's last byte does not borrow it");
+    assert_eq(_aegis_utf8(0), 0, "no Str, no Str");
+
+    # The case that matters: a scan finding that names such a file.
+    var d = aegis_new(aegis_config_default());
+    var r = aegis_scan_agent(d, "agent-name", "/nonexistent/caf\xE9");
+    var r2 = scan_result_from_json(scan_result_to_json(r));
+    assert_neq(r2, 0, "a scan of a file whose name is not UTF-8 reads back");
+    assert_eq(vec_len(scan_findings(r2)), 1, "with its finding");
+    assert_streq(str_data(finding_description(vec_get(scan_findings(r2), 0))),
+      "Binary not found at /nonexistent/caf\xEF\xBF\xBD", "the byte is U+FFFD in the description");
+
+    var e = security_event_new(EV_POLICY_VIOLATION, "s\xFF", 0, THREAT_LOW, "d\xFF");
+    event_metadata_set(e, "k\xFE", str_from("v\xFF"));
+    event_metadata_set(e, "k\xFF", str_from("v\xFE"));
+    var e2 = security_event_from_json(security_event_to_json(e));
+    assert_neq(e2, 0, "an event with such bytes in every text reads back");
+    assert_streq(str_data(event_source(e2)), "s\xEF\xBF\xBD", "source");
+    assert_streq(str_data(event_description(e2)), "d\xEF\xBF\xBD", "description");
+    assert_eq(vec_len(map_keys(event_metadata(e2))), 1, "two keys that became one are written once");
+    var mv = event_metadata_get(e2, "k\xEF\xBF\xBD");
+    assert_neq(mv, 0, "under the replaced key");
+    assert_streq(str_data(mv), "v\xEF\xBF\xBD", "and the value's byte is replaced too");
+
+    var c = aegis_config_default();
+    var dq = aegis_new(c);
+    aegis_quarantine_agent(dq, "agent-q", "because \xFF", THREAT_HIGH);
+    var q = aegis_get_quarantine(dq, "agent-q");
+    vec_push(q_events(q), str_from("id\xFF"));
+    var q2 = quarantine_entry_from_json(quarantine_entry_to_json(q));
+    assert_neq(q2, 0, "a quarantine entry reads back");
+    assert_streq(str_data(vec_get(q_events(q2), 0)), "id\xEF\xBF\xBD", "with its event ids");
+    return 0;
+}
+
+# Metadata is written in the byte order of its keys, so one event is the same
+# text in every process, and of two keys that become one the same one stays.
+# Sixteen pairs, so that an order that follows the hash seed does not pass by
+# luck.
+fn test_json_metadata_order() {
+    test_group("json_metadata_order");
+    var e = security_event_new(EV_POLICY_VIOLATION, "s", 0, THREAT_LOW, "d");
+    event_metadata_set(e, "b", str_from("2"));
+    event_metadata_set(e, "ab", str_from("1"));
+    event_metadata_set(e, "a", str_from("0"));
+    event_metadata_set(e, "\xC3\xA9", str_from("5"));
+    event_metadata_set(e, "c", str_from("4"));
+    event_metadata_set(e, "ba", str_from("3"));
+    var js = security_event_to_json(e);
+    var want = "\"metadata\":{\"a\":\"0\",\"ab\":\"1\",\"b\":\"2\",\"ba\":\"3\",\"c\":\"4\",\"\xC3\xA9\":\"5\"}";
+    assert_eq(str_contains_cstr(js, want), 1, "keys are written in byte order");
+
+    var e2 = security_event_new(EV_POLICY_VIOLATION, "s", 0, THREAT_LOW, "d");
+    var i = 0;
+    while (i < 16) {
+        var k1 = alloc(4);                              # "?\xFE" and "?\xFF"
+        var k2 = alloc(4);
+        store8(k1, 0x61 + i);
+        store8(k2, 0x61 + i);
+        store8(k1 + 1, 0xFE);
+        store8(k2 + 1, 0xFF);
+        store8(k1 + 2, 0);
+        store8(k2 + 2, 0);
+        if (i & 1) {
+            event_metadata_set(e2, k1, str_from("FE"));
+            event_metadata_set(e2, k2, str_from("FF"));
+        } else {
+            event_metadata_set(e2, k2, str_from("FF"));
+            event_metadata_set(e2, k1, str_from("FE"));
+        }
+        i = i + 1;
+    }
+    var back = security_event_from_json(security_event_to_json(e2));
+    assert_neq(back, 0, "an event with sixteen such pairs reads back");
+    if (back == 0) { return 0; }
+    assert_eq(vec_len(map_keys(event_metadata(back))), 16, "each pair is one key");
+    var firsts = 0;
+    i = 0;
+    while (i < 16) {
+        var k = alloc(8);
+        store8(k, 0x61 + i);
+        memcpy(k + 1, "\xEF\xBF\xBD", 4);
+        var v = event_metadata_get(back, k);
+        if (v != 0) {
+            if (streq(str_cstr(v), "FE") == 1) { firsts = firsts + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(firsts, 16, "with the value of the key that sorts first");
+
+    # 0x80 sorts before U+FFFD's 0xEF, 0xFF after it: neither takes its place.
+    var e3 = security_event_new(EV_POLICY_VIOLATION, "s", 0, THREAT_LOW, "d");
+    event_metadata_set(e3, "k\x80", str_from("low"));
+    event_metadata_set(e3, "k\xEF\xBF\xBD", str_from("as it stood"));
+    event_metadata_set(e3, "k\xFF", str_from("high"));
+    var js3 = security_event_to_json(e3);
+    assert_eq(str_contains_cstr(js3, "\"metadata\":{\"k\xEF\xBF\xBD\":\"as it stood\"}"), 1,
+      "a key that was UTF-8 already stays");
+    return 0;
+}
+
+# A `who` that is missing or fails is an error. It read as a host with
+# nobody logged in.
+fn test_pam_sessions_who_failure() {
+    test_group("pam_sessions_who_failure");
+    assert_eq(_pam_who_failed(0 - 1, 0 - 1), 1, "nothing ran");
+    assert_eq(_pam_who_failed(0, 0), 0, "exit 0 with no output: nobody is logged in");
+    assert_eq(_pam_who_failed(40, 0), 0, "exit 0 with output");
+    assert_eq(_pam_who_failed(0, 127), 1, "no such program");
+    assert_eq(_pam_who_failed(40, 1), 1, "output, then a failure");
+    assert_eq(_pam_who_failed(40, 0 - 2), 1, "killed at the caller's deadline");
+    assert_eq(_pam_who_failed(16383, 141), 1, "killed by a signal before the buffer was full");
+    assert_eq(_pam_who_failed(16384, 141), 0, "SIGPIPE after the buffer was full is ours");
+    assert_eq(_pam_who_failed(40, 0 - 1), 0, "end not seen, but it printed");
+    assert_eq(_pam_who_failed(0, 0 - 1), 1, "end not seen and nothing printed");
+
+    assert_eq(is_err_result(_pam_sessions_from("/nonexistent/who")), 1, "a missing program is an error");
+    #ifndef CYRIUS_TARGET_AGNOS
+    var path = "/tmp/aegis_who.sh";
+    _tmp_unlink(path);
+    _tmp_write(path, "#!/bin/sh\necho 'alice tty1 2026-12-24 10:00'\n", 0x1C0);
+    var t1, s1 = _pam_sessions_from(path);
+    assert_eq(is_err_result(t1), 0, "a program that ends well");
+    assert_eq(vec_len(s1), 1, "one session");
+    assert_streq(str_data(pam_session_user(vec_get(s1, 0))), "alice", "its user");
+    _tmp_unlink(path);
+    _tmp_write(path, "#!/bin/sh\necho 'alice tty1 2026-12-24 10:00'\nexit 1\n", 0x1C0);
+    assert_eq(is_err_result(_pam_sessions_from(path)), 1, "the same output and exit 1");
+    _tmp_unlink(path);
+    _tmp_write(path, "#!/bin/sh\ni=0\nwhile [ $i -lt 5000 ]; do\n" +
+      "echo 'alice tty1 2026-12-24 10:00'; i=$((i+1))\ndone\n", 0x1C0);
+    var t2, s2 = _pam_sessions_from(path);
+    assert_eq(is_err_result(t2), 0, "more output than the buffer holds");
+    assert_gt(vec_len(s2), 500, "is read up to the buffer's size");
+    _tmp_unlink(path);
+    #endif
+    return 0;
+}
+
+# A service directory that cannot be read is an error. It read as a host with
+# no PAM services.
+fn test_pam_services_unreadable_dir() {
+    test_group("pam_services_unreadable_dir");
+    var dir = "/tmp/aegis_pam_d";
+    _tmp_unlink("/tmp/aegis_pam_d/sshd");
+    _tmp_unlink("/tmp/aegis_pam_d/login");
+    xrmdir(dir);
+    assert_eq(is_err_result(_pam_services_in(dir)), 1, "no such directory");
+    assert_eq(xmkdir(dir, 0x1C0), 0, "directory made");
+    var t0, none = _pam_services_in(dir);
+    assert_eq(is_err_result(t0), 0, "an empty directory is read");
+    assert_eq(vec_len(none), 0, "and has no services");
+    _tmp_write("/tmp/aegis_pam_d/sshd", "auth required pam_unix.so\n", 0x1A4);
+    assert_eq(is_err_result(_pam_services_in("/tmp/aegis_pam_d/sshd")), 1, "a file is no directory");
+    var t1, one = _pam_services_in(dir);
+    assert_eq(is_err_result(t1), 0, "a directory with a file");
+    assert_eq(vec_len(one), 1, "one service");
+    assert_streq(str_cstr(vec_get(one, 0)), "sshd", "by its name");
+    _tmp_write("/tmp/aegis_pam_d/login", "auth required pam_unix.so\n", 0x1A4);
+    var t2, two = _pam_services_in(dir);
+    assert_eq(is_err_result(t2), 0, "with two");
+    assert_eq(vec_len(two), 2, "two services");
+    _tmp_unlink("/tmp/aegis_pam_d/sshd");
+    _tmp_unlink("/tmp/aegis_pam_d/login");
+    xrmdir(dir);
+    return 0;
+}
+
+# The three PAM reads, on files with known content. On agnos each of them
+# refused every file until 1.2.3.
+fn test_pam_reads_files() {
+    test_group("pam_reads_files");
+    var path = "/tmp/aegis_pam_file";
+    var link = "/tmp/aegis_pam_link";
+    _tmp_unlink(path);
+    _tmp_unlink(link);
+    assert_eq(is_err_result(_pam_users_in(path)), 1, "users: no such file");
+    assert_eq(is_err_result(_pam_user_in(path, "alice")), 1, "one user: no such file");
+    assert_eq(is_err_result(_pam_rules_in(path)), 1, "rules: no such file");
+    assert_eq(xsymlink(path, link), 0, "symlink created");
+
+    _tmp_write(path, "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1001::/home/alice:/bin/sh\n", 0x1A4);
+    var t1, users = _pam_users_in(path);
+    assert_eq(is_err_result(t1), 0, "a passwd file is read");
+    assert_eq(vec_len(users), 2, "both users");
+    assert_streq(str_cstr(pam_user_username(vec_get(users, 1))), "alice", "the second is alice");
+    assert_eq(is_err_result(_pam_users_in(link)), 1, "not through a symlink");
+    var t2, u = _pam_user_in(path, "alice");
+    assert_eq(is_err_result(t2), 0, "alice is found");
+    assert_eq(pam_user_uid(u), 1000, "with her uid");
+    assert_eq(pam_user_gid(u), 1001, "and gid");
+    assert_eq(is_err_result(_pam_user_in(path, "bob")), 1, "bob is not there");
+    assert_eq(is_err_result(_pam_user_in(link, "alice")), 1, "not through a symlink");
+
+    _tmp_write(path, "auth required pam_unix.so\naccount required pam_permit.so\n", 0x1A4);
+    var t3, rules = _pam_rules_in(path);
+    assert_eq(is_err_result(t3), 0, "a service file is read");
+    assert_eq(vec_len(rules), 2, "both rules");
+    assert_streq(str_cstr(pam_rule_module(vec_get(rules, 1))), "pam_permit.so", "the second's module");
+    assert_eq(is_err_result(_pam_rules_in(link)), 1, "not through a symlink");
+    _tmp_unlink(link);
+    _tmp_unlink(path);
+    return 0;
+}
+
+# The public functions read /etc/passwd and /etc/pam.d. What a host has there
+# is its own business, so each is held against the file itself.
+fn test_pam_reads_the_hosts_files() {
+    test_group("pam_reads_the_hosts_files");
+    var have = file_exists("/etc/passwd");
+    var t1, users = pam_list_users();
+    assert_eq(is_ok(t1), have, "the user list is Ok when there is an /etc/passwd");
+    var some = 0;
+    if (is_ok(t1) == 1) { some = vec_len(users) > 0; }
+    assert_eq(some, have, "and has a user");
+    assert_eq(is_ok(pam_get_user_info("root")), have, "and so is root");
+    assert_eq(is_err_result(pam_get_user_info("no-such-user")), 1, "a user it does not have is an error");
+
+    var t2, names = pam_list_services();
+    assert_eq(is_ok(t2), is_dir(str_from("/etc/pam.d")), "the services are Ok when there is an /etc/pam.d");
+    var differ = 0;
+    if (is_ok(t2) == 1) {
+        var i = 0;
+        while (i < vec_len(names)) {
+            var name = str_cstr(vec_get(names, i));
+            i = i + 1;
+            if (_pam_valid_service_name(name) == 0) { continue; }
+            var sb = str_builder_new();
+            str_builder_add_cstr(sb, "/etc/pam.d/");
+            str_builder_add_cstr(sb, name);
+            var by_path = is_ok(_pam_rules_in(str_cstr(str_builder_build(sb))));
+            if (is_ok(pam_read_service_config(name)) != by_path) { differ = differ + 1; }
+        }
+    }
+    assert_eq(differ, 0, "each service reads by its name as by its path");
+    return 0;
+}
+
+# A data directory that aegis cannot open, or that is behind a symlink, was
+# passed over without a finding.
+fn test_database_integrity_dir_not_openable() {
+    test_group("database_integrity_dir_not_openable");
+    #ifndef CYRIUS_TARGET_AGNOS                          # agnos's mkdir takes no mode
+    var dir = "/tmp/aegis_pgdata_closed";
+    var link = "/tmp/aegis_pgdata_link";
+    _tmp_unlink(link);
+    sys_rmdir(dir);
+    assert_eq(sys_mkdir(dir, 0x1C0), 0, "directory made");
+    assert_eq(sys_symlink(dir, link), 0, "symlink made");
+
+    var f1 = vec_new();
+    _aegis_check_dbdir(f1, "PostgreSQL", str_from(dir));
+    _aegis_check_dbdir(f1, "PostgreSQL", str_from(link));
+    assert_eq(vec_len(f1), 0, "0700: no finding, by the link neither");
+
+    sys_chmod(dir, 0x003);                               # others may enter and write, nobody may list
+    var f2 = vec_new();
+    _aegis_check_dbdir(f2, "PostgreSQL", str_from(dir));
+    assert_eq(_findings_have_category(f2, "database_permissions"), 1,
+      "a directory that others may write to and aegis may not list");
+    var f3 = vec_new();
+    _aegis_check_dbdir(f3, "PostgreSQL", str_from(link));
+    assert_eq(_findings_have_category(f3, "database_permissions"), 1, "and behind a symlink");
+    _tmp_unlink(link);
+    sys_rmdir(dir);
+    var f4 = vec_new();
+    _aegis_check_dbdir(f4, "PostgreSQL", str_from(dir));
+    assert_eq(vec_len(f4), 0, "one that is not there has no finding");
+    #endif
     return 0;
 }
 
